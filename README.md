@@ -57,7 +57,7 @@ client.off(:message)
 |-------|------------|
 | `:raw` | `message` - Raw IRC message |
 | `:connect` | `server` - Server name |
-| `:disconnect` | - |
+| `:disconnect` | `reason` - Quit message, server `ERROR` text, socket error, or ping timeout |
 | `:message` | `source`, `target`, `text` |
 | `:notice` | `source`, `target`, `text` |
 | `:join` | `channel`, `user` |
@@ -70,7 +70,7 @@ client.off(:message)
 | `:names` | `channel`, `users` |
 | `:who` | `channel`, `user`, `host`, `server`, `nick`, `away`, `realname` |
 | `:whois` | `result` (WhoisResult object) |
-| `:error` | `numeric`, `message` |
+| `:error` | `numeric`, `message` (or `exception` for unexpected internal errors) |
 
 ## Commands
 
@@ -97,6 +97,17 @@ client.mode("#channel", "+o", "nick") # Set mode
 client.who("#channel")            # WHO query
 client.whois("nick")              # WHOIS query
 client.names("#channel")          # NAMES query
+```
+
+## Connection Loss
+
+The client notices when the connection dies: the server closes it, a socket error occurs, the server sends `ERROR`, or a keepalive `PING` goes unanswered. After `stale_timeout / 2` seconds without traffic (default `stale_timeout` is 180) the client sends a `PING`; if nothing comes back within another `stale_timeout / 2`, the connection is considered lost.
+
+When that happens the client moves to `:disconnected`, emits `:disconnect` with a `reason`, and exposes it through `client.disconnect_reason`. Commands on a lost connection raise `Yaic::ConnectionError`, and pending operations (`join`, `who`, `ison`, ...) fail immediately with it instead of waiting for their timeout.
+
+```ruby
+client = Yaic::Client.new(server: "irc.libera.chat", port: 6697, ssl: true, nickname: "mynick", stale_timeout: 120)
+client.on(:disconnect) { |event| puts "Disconnected: #{event.reason}" }
 ```
 
 ## Threading

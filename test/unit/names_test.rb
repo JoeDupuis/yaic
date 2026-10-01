@@ -285,6 +285,11 @@ class NamesTest < Minitest::Test
       nil
     end
 
+    def wait_readable(_timeout)
+      sleep 0.001
+      false
+    end
+
     attr_reader :state
   end
 end

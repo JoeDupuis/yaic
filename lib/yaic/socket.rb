@@ -2,23 +2,27 @@
 
 require "socket"
 require "openssl"
+require "io/wait"
 
 module Yaic
   class Socket
+    CONNECTION_ERRORS = [IOError, SystemCallError, OpenSSL::SSL::SSLError].freeze
+    DEFAULT_WRITE_TIMEOUT = 5
+
     def state
       @monitor.synchronize { @state }
     end
 
-    def initialize(host, port, ssl: false, verify_ssl: true, connect_timeout: 30)
+    def initialize(host, port, ssl: false, verify_ssl: true, connect_timeout: 30, write_timeout: DEFAULT_WRITE_TIMEOUT)
       @host = host
       @port = port
       @ssl = ssl
       @verify_mode = verify_ssl ? OpenSSL::SSL::VERIFY_PEER : OpenSSL::SSL::VERIFY_NONE
       @connect_timeout = connect_timeout
+      @write_timeout = write_timeout
 
       @socket = nil
       @read_buffer = String.new(encoding: Encoding::ASCII_8BIT)
-      @write_queue = []
       @state = :disconnected
       @monitor = Monitor.new
     end
@@ -46,7 +50,6 @@ module Yaic
         end
         @socket = nil
         @read_buffer.clear
-        @write_queue.clear
         @state = :disconnected
       end
     end
@@ -59,27 +62,34 @@ module Yaic
           data = @socket.read_nonblock(4096)
           buffer_data(data)
           extract_message
-        rescue IO::WaitReadable
+        rescue IO::WaitReadable, IO::WaitWritable
           extract_message
-        rescue IOError, Errno::ECONNRESET
-          nil
+        rescue *CONNECTION_ERRORS => e
+          extract_message || raise(ConnectionError, describe(e))
         end
       end
     end
 
+    def wait_readable(timeout)
+      io = @monitor.synchronize do
+        return true if @socket.nil? || @read_buffer.include?("\n")
+        return true if @socket.respond_to?(:pending) && @socket.pending.positive?
+
+        @socket.to_io
+      end
+
+      !!io.wait_readable(timeout)
+    rescue IOError
+      true
+    end
+
     def write(message)
       @monitor.synchronize do
-        return if @socket.nil?
+        raise ConnectionError, "Not connected" if @socket.nil?
 
-        message = message.dup
-        message << "\r\n" unless message.end_with?("\r\n", "\n")
-
-        begin
-          @socket.write_nonblock(message)
-        rescue IO::WaitWritable
-          @write_queue << message
-          flush_write_queue
-        end
+        data = message.to_s.b
+        data << "\r\n" unless data.end_with?("\r\n", "\n")
+        write_fully(data)
       end
     end
 
@@ -96,6 +106,39 @@ module Yaic
       ssl_socket
     end
 
+    def write_fully(data)
+      deadline = monotonic_now + @write_timeout
+      until data.empty?
+        begin
+          written = @socket.write_nonblock(data)
+          data = data.byteslice(written..)
+        rescue IO::WaitWritable
+          wait_until_ready(:wait_writable, deadline)
+        rescue IO::WaitReadable
+          wait_until_ready(:wait_readable, deadline)
+        end
+      end
+    rescue *CONNECTION_ERRORS => e
+      raise ConnectionError, describe(e)
+    end
+
+    def wait_until_ready(method, deadline)
+      remaining = deadline - monotonic_now
+      return if remaining.positive? && @socket.to_io.public_send(method, remaining)
+
+      raise ConnectionError, "Write timed out after #{@write_timeout} seconds"
+    end
+
+    def describe(error)
+      return "Connection closed by server" if error.is_a?(EOFError)
+
+      "#{error.class}: #{error.message}"
+    end
+
+    def monotonic_now
+      Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    end
+
     def buffer_data(data)
       @read_buffer << data
     end
@@ -103,17 +146,6 @@ module Yaic
     def extract_message
       if (idx = @read_buffer.index("\n"))
         @read_buffer.slice!(0..idx)
-      end
-    end
-
-    def flush_write_queue
-      while @write_queue.any?
-        begin
-          @socket.write_nonblock(@write_queue.first)
-          @write_queue.shift
-        rescue IO::WaitWritable
-          break
-        end
       end
     end
   end

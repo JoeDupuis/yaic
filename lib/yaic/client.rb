@@ -41,11 +41,15 @@ module Yaic
       @monitor.synchronize { @last_received_at }
     end
 
+    def disconnect_reason
+      @monitor.synchronize { @disconnect_reason }
+    end
+
     def channels
       @monitor.synchronize { @channels.dup }
     end
 
-    def initialize(port:, host: nil, nick: nil, user: nil, realname: nil, password: nil, ssl: false, verify_ssl: true, server: nil, nickname: nil, username: nil, verbose: false)
+    def initialize(port:, host: nil, nick: nil, user: nil, realname: nil, password: nil, ssl: false, verify_ssl: true, server: nil, nickname: nil, username: nil, verbose: false, stale_timeout: STALE_TIMEOUT)
       @server = server || host
       @port = port
       @nick = nickname || nick
@@ -55,12 +59,16 @@ module Yaic
       @ssl = ssl
       @verify_ssl = verify_ssl
       @verbose = verbose
+      @stale_timeout = stale_timeout
 
       @socket = nil
       @state = :disconnected
       @isupport = {}
       @nick_attempts = 0
       @last_received_at = nil
+      @last_received_clock = nil
+      @ping_sent_clock = nil
+      @disconnect_reason = nil
       @handlers = {}
       @channels = {}
       @pending_names = {}
@@ -77,6 +85,10 @@ module Yaic
     def connect(timeout: DEFAULT_CONNECT_TIMEOUT)
       log "Connecting to #{@server}:#{@port}#{" (SSL)" if @ssl}..."
       sock = @monitor.synchronize do
+        @disconnect_reason = nil
+        @last_received_at = nil
+        @last_received_clock = nil
+        @ping_sent_clock = nil
         @socket ||= Socket.new(@server, @port, ssl: @ssl, verify_ssl: @verify_ssl)
       end
       sock.connect
@@ -92,17 +104,21 @@ module Yaic
     end
 
     def disconnect
-      socket&.disconnect
-      set_state(:disconnected)
-      @read_thread&.join(1)
+      close_connection(nil)
+      join_read_thread
     end
 
     def handle_message(message)
-      @monitor.synchronize { @last_received_at = Time.now }
+      @monitor.synchronize do
+        @last_received_at = Time.now
+        @last_received_clock = clock
+      end
 
       case message.command
       when "PING"
         handle_ping(message)
+      when "ERROR"
+        handle_server_error(message)
       when "001"
         handle_rpl_welcome(message)
       when "005"
@@ -159,7 +175,7 @@ module Yaic
     def connection_stale?
       @monitor.synchronize do
         return false if @last_received_at.nil?
-        Time.now - @last_received_at > STALE_TIMEOUT
+        Time.now - @last_received_at > @stale_timeout
       end
     end
 
@@ -183,7 +199,7 @@ module Yaic
       parts = MessageSplitter.split(text, max_bytes: max)
       parts.each do |part|
         message = Message.new(command: "PRIVMSG", params: [target, part])
-        socket.write(message.to_s)
+        write(message.to_s)
       end
       parts
     end
@@ -195,7 +211,7 @@ module Yaic
       parts = MessageSplitter.split(text, max_bytes: max)
       parts.each do |part|
         message = Message.new(command: "NOTICE", params: [target, part])
-        socket.write(message.to_s)
+        write(message.to_s)
       end
       parts
     end
@@ -204,7 +220,7 @@ module Yaic
       log "Joining #{channel}..."
       params = key ? [channel, key] : [channel]
       message = Message.new(command: "JOIN", params: params)
-      socket.write(message.to_s)
+      write(message.to_s)
       wait_until(timeout: timeout) { channel_joined?(channel) }
       log "Joined #{channel}"
     end
@@ -213,20 +229,22 @@ module Yaic
       log "Parting #{channel}..."
       params = reason ? [channel, reason] : [channel]
       message = Message.new(command: "PART", params: params)
-      socket.write(message.to_s)
+      write(message.to_s)
       wait_until(timeout: timeout) { !channel_joined?(channel) }
       log "Parted #{channel}"
     end
 
     def quit(reason = nil)
+      return unless transition_to_disconnected(reason)
+
       params = reason ? [reason] : []
-      message = Message.new(command: "QUIT", params: params)
-      socket.write(message.to_s)
-      @monitor.synchronize { @channels.clear }
-      set_state(:disconnected)
-      @read_thread&.join(5)
-      socket&.disconnect
-      emit(:disconnect, nil)
+      begin
+        socket&.write(Message.new(command: "QUIT", params: params).to_s)
+      rescue ConnectionError
+        nil
+      end
+      join_read_thread
+      finish_disconnect(reason)
       log "Disconnected"
     end
 
@@ -235,25 +253,25 @@ module Yaic
 
       old_nick = @monitor.synchronize { @nick }
       message = Message.new(command: "NICK", params: [new_nick])
-      socket.write(message.to_s)
+      write(message.to_s)
       wait_until(timeout: timeout) { @monitor.synchronize { @nick } != old_nick }
     end
 
     def topic(channel, new_topic = nil)
       params = new_topic.nil? ? [channel] : [channel, new_topic]
       message = Message.new(command: "TOPIC", params: params)
-      socket.write(message.to_s)
+      write(message.to_s)
     end
 
     def kick(channel, nick, reason = nil)
       params = reason ? [channel, nick, reason] : [channel, nick]
       message = Message.new(command: "KICK", params: params)
-      socket.write(message.to_s)
+      write(message.to_s)
     end
 
     def names(channel)
       message = Message.new(command: "NAMES", params: [channel])
-      socket.write(message.to_s)
+      write(message.to_s)
     end
 
     def mode(target, modes = nil, *args)
@@ -261,7 +279,7 @@ module Yaic
       params << modes if modes
       params.concat(args) unless args.empty?
       message = Message.new(command: "MODE", params: params)
-      socket.write(message.to_s)
+      write(message.to_s)
     end
 
     def who(mask, timeout: DEFAULT_OPERATION_TIMEOUT)
@@ -272,7 +290,7 @@ module Yaic
       end
 
       message = Message.new(command: "WHO", params: [mask])
-      socket.write(message.to_s)
+      write(message.to_s)
 
       wait_until(timeout: timeout) { @monitor.synchronize { @pending_who_complete[mask] } }
 
@@ -290,7 +308,7 @@ module Yaic
       @monitor.synchronize { @pending_whois_complete[nick] = false }
 
       message = Message.new(command: "WHOIS", params: [nick])
-      socket.write(message.to_s)
+      write(message.to_s)
 
       wait_until(timeout: timeout) { @monitor.synchronize { @pending_whois_complete[nick] } }
 
@@ -304,7 +322,7 @@ module Yaic
     end
 
     def raw(command)
-      socket.write(command)
+      write(command)
     end
 
     def ison(*nicks, timeout: DEFAULT_OPERATION_TIMEOUT)
@@ -318,7 +336,7 @@ module Yaic
       end
 
       message = Message.new(command: "ISON", params: [nicks.join(" ")])
-      socket.write(message.to_s)
+      write(message.to_s)
 
       wait_until(timeout: timeout) { @monitor.synchronize { @pending_ison_complete } }
 
@@ -366,15 +384,62 @@ module Yaic
     def wait_until(timeout:)
       deadline = Time.now + timeout
       until yield
+        raise ConnectionError, disconnect_reason || "Not connected" if state == :disconnected
         raise Yaic::TimeoutError, "Operation timed out after #{timeout} seconds" if Time.now > deadline
         sleep 0.01
       end
     end
 
+    def write(line)
+      sock = socket
+      raise ConnectionError, "Not connected" unless sock
+
+      sock.write(line)
+    rescue ConnectionError => e
+      connection_lost(e.message)
+      raise
+    end
+
+    def clock
+      Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    end
+
+    def transition_to_disconnected(reason)
+      @monitor.synchronize do
+        return false if @state == :disconnected
+
+        @state = :disconnected
+        @disconnect_reason = reason
+        true
+      end
+    end
+
+    def finish_disconnect(reason)
+      socket&.disconnect
+      @monitor.synchronize { @channels.clear }
+      emit(:disconnect, nil, reason: reason)
+    end
+
+    def close_connection(reason)
+      return false unless transition_to_disconnected(reason)
+
+      finish_disconnect(reason)
+      true
+    end
+
+    def connection_lost(reason)
+      log "Connection lost: #{reason}" if close_connection(reason)
+    end
+
+    def join_read_thread
+      thread = @read_thread
+      thread.join(1) if thread && thread != Thread.current
+    end
+
     def start_read_loop
       @read_thread = Thread.new do
         loop do
-          break if @monitor.synchronize { @state } == :disconnected
+          break if state == :disconnected
           process_incoming
         end
       end
@@ -386,19 +451,47 @@ module Yaic
         message = Message.parse(raw)
         handle_message(message) if message
       else
-        sleep 0.001
+        check_keepalive
+        socket.wait_readable(keepalive_tick)
       end
+    rescue ConnectionError => e
+      connection_lost(e.message)
     rescue => e
       emit(:error, nil, exception: e)
     end
 
-    def send_registration
-      sock = socket
-      if @password
-        sock.write(Registration.pass_message(@password).to_s)
+    def keepalive_tick
+      [@stale_timeout / 4.0, 1].min
+    end
+
+    def check_keepalive
+      action = @monitor.synchronize do
+        next if @state != :connected || @last_received_clock.nil?
+
+        now = clock
+        half = @stale_timeout / 2.0
+        if @ping_sent_clock && @ping_sent_clock > @last_received_clock
+          :timeout if now - @ping_sent_clock > half
+        elsif now - @last_received_clock > half
+          @ping_sent_clock = now
+          :ping
+        end
       end
-      sock.write(Registration.nick_message(@nick).to_s)
-      sock.write(Registration.user_message(@user, @realname).to_s)
+
+      case action
+      when :ping
+        write(Message.new(command: "PING", params: ["yaic"]).to_s)
+      when :timeout
+        connection_lost("Ping timeout: no response from server in #{@stale_timeout} seconds")
+      end
+    end
+
+    def send_registration
+      if @password
+        write(Registration.pass_message(@password).to_s)
+      end
+      write(Registration.nick_message(@nick).to_s)
+      write(Registration.user_message(@user, @realname).to_s)
     end
 
     def handle_rpl_welcome(message)
@@ -424,20 +517,23 @@ module Yaic
     end
 
     def handle_err_nicknameinuse(_message)
-      return unless @monitor.synchronize { @state } == :registering
+      new_nick = @monitor.synchronize do
+        next unless @state == :registering
 
-      @monitor.synchronize do
         @nick_attempts += 1
-        new_nick = "#{@nick.sub(/_+$/, "")}#{"_" * @nick_attempts}"
-        @nick = new_nick
-        socket.write(Registration.nick_message(@nick).to_s)
+        @nick = "#{@nick.sub(/_+$/, "")}#{"_" * @nick_attempts}"
       end
+      write(Registration.nick_message(new_nick).to_s) if new_nick
     end
 
     def handle_ping(message)
       token = message.params[0]
       pong = Message.new(command: "PONG", params: [token])
-      socket.write(pong.to_s)
+      write(pong.to_s)
+    end
+
+    def handle_server_error(message)
+      connection_lost(message.params.last || "Server closed the connection")
     end
 
     def handle_join(message)

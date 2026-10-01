@@ -217,6 +217,11 @@ class IsonTest < Minitest::Test
       nil
     end
 
+    def wait_readable(_timeout)
+      sleep 0.001
+      false
+    end
+
     attr_reader :state
   end
 
@@ -258,6 +263,11 @@ class IsonTest < Minitest::Test
           @post_connect_responses.shift
         end
       end
+    end
+
+    def wait_readable(_timeout)
+      sleep 0.001
+      false
     end
 
     def trigger_post_connect

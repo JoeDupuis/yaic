@@ -1863,6 +1863,11 @@ class ClientTest < Minitest::Test
       nil
     end
 
+    def wait_readable(_timeout)
+      sleep 0.001
+      false
+    end
+
     attr_reader :state
   end
 
@@ -1910,6 +1915,11 @@ class ClientTest < Minitest::Test
         end
       end
       nil
+    end
+
+    def wait_readable(_timeout)
+      sleep 0.001
+      false
     end
 
     def trigger_post_connect

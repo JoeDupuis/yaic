@@ -46,10 +46,4 @@ class SocketTest < Minitest::Test
     socket = Yaic::Socket.new("localhost", 6667, ssl: false)
     assert_equal :disconnected, socket.state
   end
-
-  def test_write_queue_starts_empty
-    socket = Yaic::Socket.new("localhost", 6667, ssl: false)
-    queue = socket.instance_variable_get(:@write_queue)
-    assert_empty queue
-  end
 end
