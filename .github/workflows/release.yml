@@ -1,0 +1,73 @@
+name: Release
+
+on:
+  workflow_run:
+    workflows: [Ruby]
+    types: [completed]
+    branches: [main]
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  release:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    name: Push gem to RubyGems.org
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+
+      - name: Check whether this version is already published
+        id: version
+        run: |
+          version=$(ruby -e 'require "./lib/yaic/version"; print Yaic::VERSION')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          status=$(curl -s -o /dev/null -w '%{http_code}' "https://rubygems.org/api/v2/rubygems/yaic/versions/$version.json")
+          if [ "$status" = "200" ]; then
+            echo "yaic $version is already on RubyGems.org, nothing to release."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          elif [ "$status" = "404" ]; then
+            echo "yaic $version is not on RubyGems.org yet, releasing."
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Unexpected status $status from RubyGems.org"
+            exit 1
+          fi
+
+      - name: Set up Ruby
+        if: steps.version.outputs.publish == 'true'
+        uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4 # v1.346.0
+        with:
+          bundler-cache: true
+
+      - name: Tag the release commit
+        if: steps.version.outputs.publish == 'true'
+        env:
+          TAG: v${{ steps.version.outputs.version }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          existing=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha 2>/dev/null || true)
+          if [ -z "$existing" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA"
+          elif [ "$existing" != "$SHA" ]; then
+            echo "Tag $TAG already points to $existing, not $SHA"
+            exit 1
+          fi
+
+      - name: Release
+        if: steps.version.outputs.publish == 'true'
+        uses: rubygems/release-gem@2654a0fe0dc39725c07fe84d7fe863a084f2424e # v1.5.0
