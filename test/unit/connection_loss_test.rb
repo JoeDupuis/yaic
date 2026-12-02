@@ -41,6 +41,7 @@ class ConnectionLossTest < Minitest::Test
     with_connected_client do |client, server, disconnects|
       server.drop
       wait_until(timeout: 2) { client.state == :disconnected }
+      wait_until(timeout: 2) { disconnects.size == 1 }
 
       assert_raises(Yaic::ConnectionError) { client.privmsg("#ruby", "hello") }
       assert_equal 1, disconnects.size
@@ -61,6 +62,7 @@ class ConnectionLossTest < Minitest::Test
     with_connected_client do |client, server, disconnects|
       server.drop
       wait_until(timeout: 2) { client.state == :disconnected }
+      wait_until(timeout: 2) { disconnects.size == 1 }
 
       client.quit
 
