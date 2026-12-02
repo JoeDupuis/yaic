@@ -28,6 +28,11 @@ bundle exec standardrb -A  # Run linter with auto-fix
 bin/brakeman  # Run security scanner
 ```
 
+### Releasing
+Releases are automated by `.github/workflows/release.yml` (RubyGems trusted publishing, no API key). To release:
+1. Bump `Yaic::VERSION` in `lib/yaic/version.rb`, run `bundle install` so `Gemfile.lock` matches, and move the `[Unreleased]` CHANGELOG entries under the new version.
+2. Merge to `main`. Once the `Ruby` CI workflow passes on that commit, the release workflow tags it `vX.Y.Z` and pushes the gem. Commits that don't change the version are skipped.
+
 ### Integration Test Setup
 Integration tests require a running IRC server (InspIRCd via Docker):
 ```bash
