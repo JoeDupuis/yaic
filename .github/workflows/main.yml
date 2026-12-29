@@ -18,7 +18,7 @@ jobs:
       - name: Set up Ruby
         uses: ruby/setup-ruby@v1
         with:
-          ruby-version: '4.0'
+          ruby-version: '4.1'
           bundler-cache: true
       - name: Run StandardRB
         run: bundle exec standardrb
@@ -33,7 +33,7 @@ jobs:
       - name: Set up Ruby
         uses: ruby/setup-ruby@v1
         with:
-          ruby-version: '4.0'
+          ruby-version: '4.1'
           bundler-cache: true
       - name: Run Brakeman
         run: bin/brakeman
@@ -45,7 +45,7 @@ jobs:
       matrix:
         ruby:
           - '3.2'
-          - '4.0'
+          - '4.1'
 
     steps:
       - uses: actions/checkout@v7
