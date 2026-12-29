@@ -12,7 +12,7 @@ GEM
     debug (1.13.3)
       irb (~> 1.17)
       reline (>= 0.3.8)
-    drb (2.3.1)
+    drb (2.3.2)
     erb (6.1.0)
     io-console (0.9.6)
     irb (1.19.0)
@@ -49,7 +49,7 @@ GEM
       prism (>= 1.6.0)
       rbs (>= 4.0.0)
       tsort
-    regexp_parser (2.13.4)
+    regexp_parser (2.14.0)
     reline (0.8.0)
       io-console (~> 0.9)
     rubocop (1.91.0)
@@ -105,4 +105,4 @@ DEPENDENCIES
   yaic!
 
 BUNDLED WITH
-  4.1.1
+  4.1.4
